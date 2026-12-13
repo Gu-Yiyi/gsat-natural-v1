@@ -2280,7 +2280,7 @@ function fmtClock(totalSeconds) {
 }
 /* ================= login & cross-device sync (Firebase) =================
    Same project, cloud layout and merge rules as the personal edition:
-   records live under users/{uid}/natural/ (meta + chunked collections),
+   records live under users/{uid}/sites/natural (meta doc + chunks subcollection),
    first sign-in merges this device's records with the cloud (union, never
    destructive, newer updatedAt wins for keyed records). Signed out, the
    site works exactly as before with records only in this browser; offline
@@ -2467,11 +2467,14 @@ function mergeSnapshots(a, b) {
   return { payload, sessions: [...byKey.values()] };
 }
 
-/* ---- cloud storage: users/{uid}/natural/meta + chunks ---- */
+/* ---- cloud storage: meta doc users/{uid}/sites/natural + chunks
+   subcollection users/{uid}/sites/natural/chunks (Firestore paths must
+   alternate collection/document: doc refs have an even segment count,
+   collection refs an odd one) ---- */
 async function readCloud(uid) {
   const { db } = await getFirebase();
-  const base = `users/${uid}/natural`;
-  const meta = await db.doc(`${base}/meta`).get();
+  const base = `users/${uid}/sites/natural`;
+  const meta = await db.doc(base).get();
   if (!meta.exists) return { payload: EMPTY_PAYLOAD(), sessions: [] };
   const data = meta.data() ?? {};
   const counts = data.counts ?? {};
@@ -2492,7 +2495,7 @@ async function readCloud(uid) {
 }
 async function writeCloud(uid, snap) {
   const { db } = await getFirebase();
-  const base = `users/${uid}/natural`;
+  const base = `users/${uid}/sites/natural`;
   const existing = await db.collection(`${base}/chunks`).get();
   const batch = db.batch();
   const counts = {};
@@ -2508,7 +2511,7 @@ async function writeCloud(uid, snap) {
     }
   }
   existing.forEach((d) => { if (!wanted.has(d.id)) batch.delete(d.ref); });
-  batch.set(db.doc(`${base}/meta`), {
+  batch.set(db.doc(base), {
     counts,
     studyPlan: snap.payload.studyPlan,
     mockSessions: snap.sessions,
