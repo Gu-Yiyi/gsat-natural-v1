@@ -114,6 +114,15 @@ h1,h2,h3,h4{margin:0}
 }
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:4.5rem;z-index:120;background:#22302c;color:#f2f0e7;border-radius:10px;padding:.6rem .9rem;font-size:.9375rem;display:none;align-items:center;box-shadow:0 6px 24px rgba(0,0,0,.3);max-width:min(92vw,34rem)}
 #tabbar [data-tab]{color:var(--dim);font-weight:600}
+.authbar{display:flex;align-items:center;gap:.5rem;min-width:0}
+.auth-status{display:none;font-size:.75rem;color:var(--dim);white-space:nowrap}
+@media(min-width:640px){.auth-status{display:inline}}
+.auth-login{border-radius:999px;padding:.375rem .875rem;font-size:.875rem;font-weight:700;background:var(--accent);color:#fff;min-height:2.25rem}
+.auth-account{max-width:46vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:999px;padding:.375rem .75rem;font-size:.875rem;min-height:2.25rem}
+.auth-form{display:flex;flex-direction:column;gap:.75rem;font-size:.9375rem;line-height:1.7}
+.auth-form p{margin:0}
+.auth-form label{display:block;font-weight:700}
+.auth-form input{display:block;width:100%;margin-top:.25rem;font-weight:400}
 #tabbar [data-tab][aria-current="page"]{color:var(--accent)}
 .katex{font-size:1.04em}
 @media print{
@@ -125,8 +134,12 @@ h1,h2,h3,h4{margin:0}
 </style>
 </head>
 <body>
-<div id="backbar" style="display:none;position:sticky;top:0;z-index:40;border-bottom:1px solid var(--border);padding:.5rem 1rem;background:var(--bg)">
-  <button type="button" id="backbtn" class="btn" aria-label="返回上一頁">← 返回</button>
+<div id="topbar" style="position:sticky;top:0;z-index:40;display:flex;align-items:center;justify-content:space-between;gap:.5rem;border-bottom:1px solid var(--border);padding:.5rem 1rem;background:var(--bg)">
+  <div><button type="button" id="backbtn" class="btn" style="display:none" aria-label="返回上一頁">← 返回</button></div>
+  <div class="authbar" id="authbar">
+    <span class="auth-status" id="auth-status" role="status">未登入 · 紀錄只存這台裝置</span>
+    <button type="button" id="auth-btn" class="auth-login" aria-label="登入以同步紀錄">登入</button>
+  </div>
 </div>
 <main id="app"></main>
 <div id="print-area" style="display:none"></div>
@@ -197,21 +210,64 @@ function addDays(dateStr, n) {
 /* ================= user store (localStorage) ================= */
 const LS_KEY = "gsat-natural-public-v1";
 let DB;
+/* DB.meta holds an updatedAt stamp per keyed record (wrong book, schedule,
+   notes, highlights, scratchpads, drawings, study plan) so cross-device
+   sync can keep whichever side changed most recently. Records that predate
+   sync have no stamp and export as epoch, so they never overwrite a newer
+   cloud copy; they are still uploaded and merged (union, never deleted). */
+function freshMeta() {
+  return { wrong: {}, sched: {}, notes: {}, highlights: {}, scratch: {}, drawing: {}, plan: null };
+}
 function freshDB() {
-  return { attempts: [], wrong: {}, sched: {}, notes: {}, highlights: {}, scratch: {}, drawing: {}, mocks: [], plan: null, seqA: 1, seqM: 1 };
+  return { attempts: [], wrong: {}, sched: {}, notes: {}, highlights: {}, scratch: {}, drawing: {}, mocks: [], plan: null, seqA: 1, seqM: 1, meta: freshMeta() };
 }
 function loadDB() {
   try {
     const raw = localStorage.getItem(LS_KEY);
     if (raw) {
       const d = JSON.parse(raw);
-      if (d && Array.isArray(d.attempts) && Array.isArray(d.mocks)) return Object.assign(freshDB(), d);
+      if (d && Array.isArray(d.attempts) && Array.isArray(d.mocks)) {
+        const db = Object.assign(freshDB(), d);
+        db.meta = Object.assign(freshMeta(), d.meta && typeof d.meta === "object" ? d.meta : {});
+        return db;
+      }
     }
   } catch (e) { /* fall through */ }
   return freshDB();
 }
 DB = loadDB();
+const KEYED_MAPS = ["wrong", "sched", "notes", "highlights", "scratch", "drawing"];
+function keyedSnapshot() {
+  const snap = { plan: DB.plan ? JSON.stringify(DB.plan) : null };
+  for (const k of KEYED_MAPS) {
+    snap[k] = {};
+    for (const [qid, v] of Object.entries(DB[k] ?? {})) snap[k][qid] = JSON.stringify(v);
+  }
+  return snap;
+}
+let dbShadow = keyedSnapshot();
+function stampChangedRecords() {
+  const now = new Date().toISOString();
+  const cur = keyedSnapshot();
+  for (const k of KEYED_MAPS) {
+    for (const qid of Object.keys(cur[k])) {
+      if (dbShadow[k][qid] !== cur[k][qid]) DB.meta[k][qid] = now;
+    }
+    for (const qid of Object.keys(dbShadow[k])) {
+      if (!(qid in cur[k])) delete DB.meta[k][qid];
+    }
+  }
+  if (cur.plan !== dbShadow.plan) DB.meta.plan = DB.plan ? now : null;
+  dbShadow = cur;
+}
 function saveDB() {
+  stampChangedRecords();
+  try { localStorage.setItem(LS_KEY, JSON.stringify(DB)); } catch (e) { /* storage full: continue in-memory */ }
+}
+/* Persist after sync applied cloud records: their stamps already came from
+   the cloud, so do not restamp them as freshly edited on this device. */
+function persistDBRaw() {
+  dbShadow = keyedSnapshot();
   try { localStorage.setItem(LS_KEY, JSON.stringify(DB)); } catch (e) { /* storage full: continue in-memory */ }
 }
 
@@ -1076,7 +1132,8 @@ function render() {
   const v = currentView();
   const app = document.getElementById("app");
   const inMockRun = v.name === "mockRun" || v.name === "mockGenRun";
-  document.getElementById("backbar").style.display = navStack.length > 1 && !inMockRun ? "block" : "none";
+  document.getElementById("topbar").style.display = inMockRun ? "none" : "flex";
+  document.getElementById("backbtn").style.display = navStack.length > 1 ? "" : "none";
   document.getElementById("tabbar").style.display = inMockRun ? "none" : "block";
   const tab = TAB_OF(v.name);
   document.querySelectorAll("#tabbar [data-tab]").forEach((b) => {
@@ -1246,7 +1303,7 @@ VIEWS.home = (app) => {
         </div>`).join("")}
       </div>
       <p class="xsmall dim" style="margin-top:.5rem">全站共 ${DATA.totals.questions} 題・${DATA.totals.points} 分・${DATA.totals.units} 單元・${DATA.totals.kps} 知識點。題目與答案出自大考中心（CEEC）官方試題與參考答案。</p>
-      <p class="xsmall dim" style="margin-top:.25rem">你的作答紀錄、錯題本、筆記與模考成績只保存在這台裝置的瀏覽器中，不會上傳，也不會跨裝置同步；清除瀏覽器資料將一併刪除。</p>
+      <p class="xsmall dim" style="margin-top:.25rem">未登入時，你的作答紀錄、錯題本、筆記與模考成績只保存在這台裝置的瀏覽器中；登入後紀錄會同步到雲端，換裝置登入同一個帳號即可還原，每個人只能讀寫自己帳號的紀錄。清除瀏覽器資料將刪除本機紀錄（已同步到雲端的紀錄不受影響）。</p>
     </section>
   </div>`;
   app.querySelectorAll("[data-resume]").forEach((b) => b.addEventListener("click", () => {
@@ -2119,6 +2176,7 @@ VIEWS.review = (app) => {
       const countEl = app.querySelector("#plan-count");
       if (!dateEl.value) { planMsg = "請先選擇目標日期"; draw(); return; }
       DB.plan = { targetDate: dateEl.value, dailyCount: Math.max(1, Math.min(100, Number(countEl.value) || 1)) };
+      DB.meta.plan = new Date().toISOString();
       saveDB();
       planMsg = "學習計畫已儲存";
       draw();
@@ -2220,6 +2278,514 @@ function fmtClock(totalSeconds) {
   const sec = s % 60;
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${m}:${String(sec).padStart(2, "0")}`;
 }
+/* ================= login & cross-device sync (Firebase) =================
+   Same project, cloud layout and merge rules as the personal edition:
+   records live under users/{uid}/natural/ (meta + chunked collections),
+   first sign-in merges this device's records with the cloud (union, never
+   destructive, newer updatedAt wins for keyed records). Signed out, the
+   site works exactly as before with records only in this browser; offline
+   or failed sync only changes the visible status, never blocks use and
+   never touches local data. The Firebase web config is a public identifier;
+   access control is the Firestore rule that each user may only read/write
+   users/{their own uid}/... */
+const FIREBASE_CONFIG = {
+  apiKey: "AIzaSyCSIWXWO1iXw3RhG3GxiQNhJwZpDjqRA44",
+  authDomain: "gsat-study-sync.firebaseapp.com",
+  projectId: "gsat-study-sync",
+  storageBucket: "gsat-study-sync.firebasestorage.app",
+  messagingSenderId: "872424206636",
+  appId: "1:872424206636:web:952302720ccea498b87c89",
+};
+const FIREBASE_SDK_VERSION = "11.10.0";
+const SYNC_KEYED = ["wrongMarks", "reviewSchedule", "notes", "highlights", "scratchpads", "drawings"];
+const SYNC_COLLECTIONS = [...SYNC_KEYED, "attempts", "mockResults"];
+const SYNC_CHUNK_LIMIT = 400;
+const EPOCH_ISO = "1970-01-01T00:00:00.000Z";
+const EMPTY_PAYLOAD = () => ({ attempts: [], mockResults: [], wrongMarks: [], reviewSchedule: [], notes: [], highlights: [], scratchpads: [], drawings: [], studyPlan: null });
+
+let syncUser = null;
+let syncState = { kind: "signedOut" };
+let syncing = false;
+let firebaseSdkPromise = null;
+let authInitialized = false;
+
+function syncStatusText(state) {
+  switch (state.kind) {
+    case "syncing": return "同步中…";
+    case "synced": return `已同步 ${new Date(state.at).toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit" })}`;
+    case "error": return "同步失敗（本機紀錄不受影響）";
+    default: return "未登入 · 紀錄只存這台裝置";
+  }
+}
+function renderAuthBar() {
+  const statusEl = document.getElementById("auth-status");
+  const btn = document.getElementById("auth-btn");
+  if (statusEl) statusEl.textContent = syncStatusText(syncState);
+  if (btn) {
+    if (syncUser) {
+      btn.className = "auth-account";
+      btn.textContent = `👤 ${syncUser.email || syncUser.name || "已登入"}`;
+      btn.setAttribute("aria-label", `帳號與同步設定，目前登入 ${syncUser.email || syncUser.name}`);
+    } else {
+      btn.className = "auth-login";
+      btn.textContent = "登入";
+      btn.setAttribute("aria-label", "登入以同步紀錄");
+    }
+  }
+  const dlgStatus = document.getElementById("auth-dlg-status");
+  if (dlgStatus) {
+    dlgStatus.textContent = syncState.kind === "error" ? syncState.message : syncStatusText(syncState);
+    dlgStatus.style.color = syncState.kind === "error" ? "var(--coral)" : "var(--dim)";
+  }
+  const dlgSync = document.getElementById("auth-sync-now");
+  if (dlgSync) {
+    dlgSync.disabled = syncState.kind === "syncing";
+    dlgSync.textContent = syncState.kind === "syncing" ? "同步中…" : "立即同步";
+  }
+}
+function setSyncState(s) { syncState = s; renderAuthBar(); }
+function setSyncUser(u) { syncUser = u; renderAuthBar(); }
+
+/* Load the Firebase compat SDK on demand (classic scripts, global
+   `firebase`); a failed load leaves the site fully usable signed-out and
+   the next login attempt retries. */
+function loadFirebaseSdk() {
+  if (window.firebase && window.firebase.auth && window.firebase.firestore) return Promise.resolve();
+  if (firebaseSdkPromise) return firebaseSdkPromise;
+  const load = (name) => new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/firebase-${name}-compat.js`;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error("firebase-sdk-load-failed"));
+    document.head.appendChild(s);
+  });
+  firebaseSdkPromise = load("app").then(() => load("auth")).then(() => load("firestore"))
+    .catch((e) => { firebaseSdkPromise = null; throw e; });
+  return firebaseSdkPromise;
+}
+async function getFirebase() {
+  await loadFirebaseSdk();
+  if (!window.firebase.apps.length) window.firebase.initializeApp(FIREBASE_CONFIG);
+  return { auth: window.firebase.auth(), db: window.firebase.firestore() };
+}
+
+/* ---- local records <-> cloud payload (personal edition's row shapes) ---- */
+function parseJsonField(v, fallback) {
+  if (typeof v === "string") { try { return JSON.parse(v); } catch (e) { return fallback; } }
+  return v ?? fallback;
+}
+function buildLocalSnapshot() {
+  const stamp = (map, qid) => DB.meta[map][qid] || EPOCH_ISO;
+  const payload = {
+    attempts: DB.attempts.map((a) => ({
+      questionId: a.questionId, mode: a.mode, mockId: a.mockId ?? null,
+      given: JSON.stringify(a.given ?? []), score: a.score, maxScore: a.maxScore,
+      seconds: a.seconds ?? 0, revisits: a.revisits ?? 0, hintsUsed: a.hintsUsed ?? 0,
+      uncertain: a.uncertain ? 1 : 0, errorCause: a.errorCause ?? null,
+      createdAt: new Date(a.ts || 0).toISOString(),
+    })),
+    mockResults: DB.mocks.map((m) => ({
+      kind: m.kind, year: m.year, seed: m.seed ?? null,
+      composition: JSON.stringify(m.composition ?? []), subject: m.subject ?? null,
+      title: m.title ?? null, maxScore: m.maxScore, mode: m.mode,
+      rawScore: m.rawScore, level: m.level, durationSec: m.durationSec,
+      subjectScores: JSON.stringify(m.subjectScores ?? {}),
+      subjectSeconds: JSON.stringify(m.subjectSeconds ?? {}),
+      slowIds: JSON.stringify(m.slowIds ?? []), answers: JSON.stringify(m.answers ?? []),
+      pendingSelfGrade: m.pendingSelfGrade ? 1 : 0, autoSubmitted: m.autoSubmitted ? 1 : 0,
+      submittedAt: m.submittedAt,
+    })),
+    wrongMarks: Object.entries(DB.wrong).map(([qid, v]) => ({ questionId: qid, reason: v.reason, errorCause: v.errorCause ?? null, updatedAt: stamp("wrong", qid) })),
+    reviewSchedule: Object.entries(DB.sched).map(([qid, v]) => ({ questionId: qid, stage: v.stage, dueDate: v.dueDate, updatedAt: stamp("sched", qid) })),
+    notes: Object.entries(DB.notes).map(([qid, v]) => ({ questionId: qid, text: v, updatedAt: stamp("notes", qid) })),
+    highlights: Object.entries(DB.highlights).map(([qid, v]) => ({ questionId: qid, items: JSON.stringify(v ?? []), updatedAt: stamp("highlights", qid) })),
+    scratchpads: Object.entries(DB.scratch).map(([qid, v]) => ({ questionId: qid, strokes: JSON.stringify(v ?? []), updatedAt: stamp("scratch", qid) })),
+    drawings: Object.entries(DB.drawing).map(([qid, v]) => ({ questionId: qid, strokes: JSON.stringify(v ?? []), updatedAt: stamp("drawing", qid) })),
+    studyPlan: DB.plan ? { targetDate: DB.plan.targetDate, dailyCount: DB.plan.dailyCount, createdAt: DB.meta.plan || EPOCH_ISO } : null,
+  };
+  const sessions = listMockSessions().map(({ key, session }) => ({ key, startedAt: session.startedAt, raw: JSON.stringify(session) }));
+  return { payload, sessions };
+}
+
+/* ---- merging: union, never destructive ---- */
+function mergeKeyedRows(a, b) {
+  const map = new Map();
+  for (const r of a) map.set(String(r.questionId ?? ""), r);
+  for (const r of b) {
+    const k = String(r.questionId ?? "");
+    const prev = map.get(k);
+    if (!prev || String(r.updatedAt ?? "") >= String(prev.updatedAt ?? "")) map.set(k, r);
+  }
+  return [...map.values()];
+}
+const attemptContentKey = (r) => `${r.questionId}|${Date.parse(r.createdAt) || 0}|${r.mode}|${typeof r.given === "string" ? r.given : JSON.stringify(r.given ?? [])}`;
+const mockContentKey = (r) => `${Date.parse(r.submittedAt) || 0}|${r.kind}|${r.year}|${r.title ?? ""}`;
+function mergeLogRows(a, b, keyOf, prefer) {
+  const map = new Map();
+  for (const r of a) map.set(keyOf(r), r);
+  for (const r of b) {
+    const k = keyOf(r);
+    const prev = map.get(k);
+    if (!prev || prefer(r, prev)) map.set(k, r);
+  }
+  return [...map.values()];
+}
+function mergeSnapshots(a, b) {
+  const payload = EMPTY_PAYLOAD();
+  for (const k of SYNC_KEYED) payload[k] = mergeKeyedRows(a.payload[k] ?? [], b.payload[k] ?? []);
+  /* Log rows dedupe by content. Score is left out of the key so a mock
+     attempt whose score was later self-graded (finalize) stays one record;
+     the mock detail below then settles which score is current. */
+  payload.mockResults = mergeLogRows(a.payload.mockResults ?? [], b.payload.mockResults ?? [], mockContentKey, (r, prev) => {
+    const graded = (m) => parseJsonField(m.answers, []).filter((d) => d && d.selfGraded).length;
+    if (!!r.pendingSelfGrade !== !!prev.pendingSelfGrade) return !r.pendingSelfGrade;
+    return graded(r) >= graded(prev);
+  });
+  payload.attempts = mergeLogRows(a.payload.attempts ?? [], b.payload.attempts ?? [], attemptContentKey, () => true);
+  for (const att of payload.attempts) {
+    if (att.mode !== "mock") continue;
+    const ts = Date.parse(att.createdAt) || 0;
+    let best = null;
+    for (const m of payload.mockResults) {
+      const sub = Date.parse(m.submittedAt) || 0;
+      if (sub > ts + 60000 || ts - sub > 30 * 60000) continue;
+      const detail = parseJsonField(m.answers, []).find((d) => d && d.questionId === att.questionId);
+      if (detail && (!best || sub > best.sub)) best = { sub, score: detail.score };
+    }
+    if (best) att.score = best.score;
+  }
+  payload.attempts.sort((x, y) => (Date.parse(x.createdAt) || 0) - (Date.parse(y.createdAt) || 0));
+  payload.mockResults.sort((x, y) => (Date.parse(x.submittedAt) || 0) - (Date.parse(y.submittedAt) || 0));
+  const pa = a.payload.studyPlan, pb = b.payload.studyPlan;
+  payload.studyPlan = !pa ? pb : !pb ? pa : String(pb.createdAt ?? "") >= String(pa.createdAt ?? "") ? pb : pa;
+  const byKey = new Map();
+  for (const s of a.sessions) byKey.set(s.key, s);
+  for (const s of b.sessions) {
+    const prev = byKey.get(s.key);
+    if (!prev || s.startedAt >= prev.startedAt) byKey.set(s.key, s);
+  }
+  return { payload, sessions: [...byKey.values()] };
+}
+
+/* ---- cloud storage: users/{uid}/natural/meta + chunks ---- */
+async function readCloud(uid) {
+  const { db } = await getFirebase();
+  const base = `users/${uid}/natural`;
+  const meta = await db.doc(`${base}/meta`).get();
+  if (!meta.exists) return { payload: EMPTY_PAYLOAD(), sessions: [] };
+  const data = meta.data() ?? {};
+  const counts = data.counts ?? {};
+  const payload = EMPTY_PAYLOAD();
+  payload.studyPlan = data.studyPlan ?? null;
+  const jobs = [];
+  for (const k of SYNC_COLLECTIONS) {
+    const n = Math.ceil((counts[k] ?? 0) / SYNC_CHUNK_LIMIT);
+    for (let i = 0; i < n; i++) {
+      jobs.push(db.doc(`${base}/chunks/${k}_${i}`).get().then((d) => {
+        if (d.exists) payload[k].push(...(d.data().rows ?? []));
+      }));
+    }
+  }
+  await Promise.all(jobs);
+  const sessions = Array.isArray(data.mockSessions) ? data.mockSessions : [];
+  return { payload, sessions };
+}
+async function writeCloud(uid, snap) {
+  const { db } = await getFirebase();
+  const base = `users/${uid}/natural`;
+  const existing = await db.collection(`${base}/chunks`).get();
+  const batch = db.batch();
+  const counts = {};
+  const wanted = new Set();
+  for (const k of SYNC_COLLECTIONS) {
+    const rows = snap.payload[k];
+    counts[k] = rows.length;
+    const n = Math.max(1, Math.ceil(rows.length / SYNC_CHUNK_LIMIT));
+    for (let i = 0; i < n; i++) {
+      const id = `${k}_${i}`;
+      wanted.add(id);
+      batch.set(db.doc(`${base}/chunks/${id}`), { rows: rows.slice(i * SYNC_CHUNK_LIMIT, (i + 1) * SYNC_CHUNK_LIMIT) });
+    }
+  }
+  existing.forEach((d) => { if (!wanted.has(d.id)) batch.delete(d.ref); });
+  batch.set(db.doc(`${base}/meta`), {
+    counts,
+    studyPlan: snap.payload.studyPlan,
+    mockSessions: snap.sessions,
+    updatedAt: new Date().toISOString(),
+  });
+  await batch.commit();
+}
+
+/* ---- applying the merged snapshot locally (merge-only) ---- */
+function applySnapshot(snap) {
+  for (const s of snap.sessions) {
+    if (!loadMockSession(s.key)) {
+      try {
+        const parsed = JSON.parse(s.raw);
+        if (parsed && typeof parsed.totalSec === "number") localStorage.setItem(SESSION_PREFIX + s.key, s.raw);
+      } catch (e) { /* malformed cloud row: skip */ }
+    }
+  }
+  const p = snap.payload;
+  /* mocks first, so imported mock attempts can relink to the local mock id
+     (cloud rows carry the origin device's mockId, which means nothing here) */
+  const localMockByKey = new Map(DB.mocks.map((m) => [mockContentKey(m), m]));
+  for (const r of p.mockResults) {
+    const key = mockContentKey(r);
+    const existing = localMockByKey.get(key);
+    const fields = {
+      kind: r.kind, year: Number(r.year ?? 0), seed: r.seed ?? null,
+      composition: parseJsonField(r.composition, []), subject: r.subject ?? null,
+      title: r.title ?? null, maxScore: Number(r.maxScore ?? 128), mode: r.mode === "practice" ? "practice" : "strict",
+      rawScore: Number(r.rawScore ?? 0), level: Number(r.level ?? 0), durationSec: Number(r.durationSec ?? 0),
+      subjectScores: parseJsonField(r.subjectScores, {}), subjectSeconds: parseJsonField(r.subjectSeconds, {}),
+      slowIds: parseJsonField(r.slowIds, []), answers: parseJsonField(r.answers, []),
+      pendingSelfGrade: !!r.pendingSelfGrade, autoSubmitted: !!r.autoSubmitted,
+      submittedAt: r.submittedAt,
+    };
+    if (existing) {
+      if (existing.pendingSelfGrade && !fields.pendingSelfGrade) Object.assign(existing, fields);
+    } else {
+      const mock = { id: DB.seqM++, ...fields };
+      DB.mocks.push(mock);
+      localMockByKey.set(key, mock);
+    }
+  }
+  const relinkMockId = (r) => {
+    if (r.mockId === null || r.mockId === undefined) return null;
+    const ts = Date.parse(r.createdAt) || 0;
+    let best = null;
+    for (const m of DB.mocks) {
+      const sub = Date.parse(m.submittedAt) || 0;
+      if (sub > ts + 60000 || ts - sub > 30 * 60000) continue;
+      if (!(m.composition ?? []).includes(r.questionId)) continue;
+      if (!best || sub > best.sub) best = { sub, id: m.id };
+    }
+    return best ? best.id : null;
+  };
+  const localAttemptByKey = new Map(DB.attempts.map((a) => [attemptContentKey({
+    questionId: a.questionId, createdAt: new Date(a.ts || 0).toISOString(), mode: a.mode, given: JSON.stringify(a.given ?? []),
+  }), a]));
+  for (const r of p.attempts) {
+    const existing = localAttemptByKey.get(attemptContentKey(r));
+    if (existing) {
+      existing.score = Number(r.score ?? existing.score);
+      existing.maxScore = Number(r.maxScore ?? existing.maxScore);
+      existing.seconds = Number(r.seconds ?? existing.seconds);
+      existing.revisits = Number(r.revisits ?? existing.revisits);
+      existing.hintsUsed = Number(r.hintsUsed ?? existing.hintsUsed);
+      existing.uncertain = !!r.uncertain;
+    } else if (r.questionId) {
+      const att = {
+        id: DB.seqA++, questionId: r.questionId, mode: r.mode, mockId: relinkMockId(r),
+        given: parseJsonField(r.given, []), score: Number(r.score ?? 0), maxScore: Number(r.maxScore ?? 0),
+        seconds: Number(r.seconds ?? 0), revisits: Number(r.revisits ?? 0), hintsUsed: Number(r.hintsUsed ?? 0),
+        uncertain: !!r.uncertain, ts: Date.parse(r.createdAt) || 0,
+      };
+      DB.attempts.push(att);
+      localAttemptByKey.set(attemptContentKey(r), att);
+    }
+  }
+  DB.attempts.sort((x, y) => (x.ts || 0) - (y.ts || 0));
+  const applyKeyed = (rows, map, convert) => {
+    for (const r of rows) {
+      const qid = String(r.questionId ?? "");
+      if (!qid) continue;
+      const localStamp = DB.meta[map][qid];
+      if (qid in DB[map] && localStamp && String(localStamp) > String(r.updatedAt ?? "")) continue;
+      const value = convert(r);
+      if (value === undefined) delete DB[map][qid]; else DB[map][qid] = value;
+      DB.meta[map][qid] = String(r.updatedAt ?? EPOCH_ISO);
+    }
+  };
+  applyKeyed(p.wrongMarks, "wrong", (r) => ({ reason: ["wrong", "uncertain", "slow"].includes(r.reason) ? r.reason : "wrong", errorCause: r.errorCause ?? null }));
+  applyKeyed(p.reviewSchedule, "sched", (r) => ({ stage: Number(r.stage ?? 0), dueDate: String(r.dueDate ?? "") }));
+  applyKeyed(p.notes, "notes", (r) => (r.text ? String(r.text) : undefined));
+  applyKeyed(p.highlights, "highlights", (r) => { const v = parseJsonField(r.items, []); return Array.isArray(v) && v.length ? v : undefined; });
+  applyKeyed(p.scratchpads, "scratch", (r) => { const v = parseJsonField(r.strokes, []); return Array.isArray(v) && v.length ? v : undefined; });
+  applyKeyed(p.drawings, "drawing", (r) => { const v = parseJsonField(r.strokes, []); return Array.isArray(v) && v.length ? v : undefined; });
+  if (p.studyPlan && /^\d{4}-\d{2}-\d{2}$/.test(String(p.studyPlan.targetDate ?? ""))) {
+    if (!DB.plan || String(DB.meta.plan ?? "") <= String(p.studyPlan.createdAt ?? "")) {
+      DB.plan = { targetDate: p.studyPlan.targetDate, dailyCount: Math.min(100, Math.max(1, Math.round(Number(p.studyPlan.dailyCount) || 1))) };
+      DB.meta.plan = String(p.studyPlan.createdAt ?? EPOCH_ISO);
+    }
+  }
+  persistDBRaw();
+}
+
+function friendlySyncError(e) {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (msg.includes("permission-denied")) {
+    return "雲端拒絕存取：可能是 Firestore 安全規則尚未套用。若持續發生，請到 Firebase Console → Firestore Database → 規則，確認已發布「只能存取自己資料」的規則後再試。";
+  }
+  if (msg.includes("unavailable") || msg.includes("network") || msg.includes("Failed to fetch") || msg.includes("firebase-sdk-load-failed")) {
+    return "目前離線或網路不穩，同步失敗；本機紀錄不受影響，連線後按「立即同步」即可。";
+  }
+  return `同步失敗：${msg}`;
+}
+async function runSync() {
+  const user = syncUser;
+  if (!user || syncing) return;
+  syncing = true;
+  setSyncState({ kind: "syncing" });
+  try {
+    const local = buildLocalSnapshot();
+    const cloud = await readCloud(user.uid);
+    const merged = mergeSnapshots(local, cloud);
+    await writeCloud(user.uid, merged);
+    applySnapshot(merged);
+    setSyncState({ kind: "synced", at: Date.now() });
+    /* Refresh list/dashboard views so restored records show right away;
+       never interrupt a question or a running mock. */
+    const v = currentView();
+    if (["home", "review", "mockSetup", "mockHistory", "chapters", "practice", "notes", "heatmap", "converter", "strategy"].includes(v.name)) {
+      const entry = navStack[navStack.length - 1];
+      if (entry) entry.scrollY = window.scrollY;
+      render();
+    }
+  } catch (e) {
+    setSyncState({ kind: "error", message: friendlySyncError(e) });
+  } finally {
+    syncing = false;
+  }
+}
+
+/* ---- auth ---- */
+function authErrorText(e) {
+  const code = (e && e.code) || "";
+  switch (code) {
+    case "auth/invalid-email": return "Email 格式不正確。";
+    case "auth/user-not-found":
+    case "auth/wrong-password":
+    case "auth/invalid-credential": return "Email 或密碼不正確，請再試一次（還沒有帳號的話請先註冊）。";
+    case "auth/email-already-in-use": return "這個 Email 已經註冊過了，請直接登入。";
+    case "auth/weak-password": return "密碼至少需要 6 個字元。";
+    case "auth/popup-closed-by-user": return "登入視窗被關閉了，請再試一次。";
+    case "auth/popup-blocked": return "瀏覽器擋下了登入彈出視窗，請允許彈出視窗後再試。";
+    case "auth/unauthorized-domain": return "這個網站的網域尚未加入 Firebase 允許清單，請在 Firebase Console 的 Authentication → 設定 → 已授權網域加入目前網域。";
+    case "auth/network-request-failed": return "網路連線失敗，請檢查網路後再試。";
+    default:
+      if (e instanceof Error && e.message.includes("firebase-sdk-load-failed")) return "網路連線失敗，請檢查網路後再試。";
+      return e instanceof Error ? `登入失敗：${e.message}` : "登入失敗，請再試一次。";
+  }
+}
+async function initAuth() {
+  if (authInitialized) return;
+  authInitialized = true;
+  renderAuthBar();
+  try {
+    const { auth } = await getFirebase();
+    auth.onAuthStateChanged((u) => {
+      if (u) {
+        setSyncUser({ uid: u.uid, email: u.email ?? "", name: u.displayName ?? "" });
+        runSync();
+      } else {
+        setSyncUser(null);
+        setSyncState({ kind: "signedOut" });
+      }
+    });
+  } catch (e) {
+    /* SDK unreachable (offline / blocked): stay signed-out and fully usable;
+       tapping 登入 retries the load. */
+    authInitialized = false;
+    renderAuthBar();
+  }
+}
+async function signInEmail(email, password) {
+  const { auth } = await getFirebase();
+  await auth.signInWithEmailAndPassword(email, password);
+}
+async function registerEmail(email, password) {
+  const { auth } = await getFirebase();
+  await auth.createUserWithEmailAndPassword(email, password);
+}
+async function signInGoogle() {
+  const { auth } = await getFirebase();
+  await auth.signInWithPopup(new window.firebase.auth.GoogleAuthProvider());
+}
+async function signOutUser() {
+  await runSync();
+  const { auth } = await getFirebase();
+  await auth.signOut();
+}
+
+/* ---- login / account dialog (same interface as the personal edition) ---- */
+function openAuthDialog() {
+  if (!authInitialized) initAuth();
+  if (syncUser) {
+    const body = openDialog("帳號與同步", `<div class="auth-form">
+      <p>目前登入：<b>${esc(syncUser.email || syncUser.name)}</b></p>
+      <p id="auth-dlg-status" role="status" style="color:${syncState.kind === "error" ? "var(--coral)" : "var(--dim)"}">${esc(syncState.kind === "error" ? syncState.message : syncStatusText(syncState))}</p>
+      <p class="dim">同步範圍：錯題本、複習排程、刷題與模考紀錄、筆記、標記、計算紙與作圖、讀書計畫、進行中的模考。技能樹與徽章是由作答紀錄自動計算的，會跟著作答紀錄一起還原，不需另外同步。每個人只能讀寫自己帳號的紀錄。</p>
+      <div style="display:flex;flex-wrap:wrap;gap:.5rem">
+        <button type="button" class="btn btn-primary" id="auth-sync-now" ${syncState.kind === "syncing" ? "disabled" : ""}>${syncState.kind === "syncing" ? "同步中…" : "立即同步"}</button>
+        <button type="button" class="btn" id="auth-sign-out">登出</button>
+      </div>
+    </div>`);
+    body.querySelector("#auth-sync-now").addEventListener("click", () => runSync());
+    const outBtn = body.querySelector("#auth-sign-out");
+    outBtn.addEventListener("click", async () => {
+      outBtn.disabled = true;
+      try {
+        await signOutUser();
+        closeDialog();
+        notify("已登出，紀錄維持保存在這台裝置");
+      } catch (e) {
+        outBtn.disabled = false;
+        notify(authErrorText(e));
+      }
+    });
+    return;
+  }
+  const body = openDialog("登入 / 註冊", `<div class="auth-form">
+    <p class="dim">登入後，你的錯題本、作答紀錄、複習排程等個人紀錄會同步到雲端，換裝置登入同一個帳號就能還原，每個人只能讀寫自己帳號的紀錄。沒登入也能照常使用，紀錄只存這台裝置。第一次登入會自動把這台裝置的舊紀錄合併上傳，不會遺失。</p>
+    <label>Email<input type="email" id="auth-email" autocomplete="email" placeholder="you@example.com" /></label>
+    <label>密碼<input type="password" id="auth-password" autocomplete="current-password" placeholder="至少 6 個字元" /></label>
+    <p id="auth-error" role="alert" style="color:var(--coral);display:none"></p>
+    <div style="display:flex;flex-wrap:wrap;gap:.5rem">
+      <button type="button" class="btn btn-primary" id="auth-email-btn">用 Email 登入</button>
+      <button type="button" class="btn" id="auth-register-btn">註冊新帳號</button>
+      <button type="button" class="btn" id="auth-google-btn">用 Google 登入</button>
+    </div>
+  </div>`);
+  const emailEl = body.querySelector("#auth-email");
+  const passwordEl = body.querySelector("#auth-password");
+  const errorEl = body.querySelector("#auth-error");
+  const buttons = {
+    email: body.querySelector("#auth-email-btn"),
+    register: body.querySelector("#auth-register-btn"),
+    google: body.querySelector("#auth-google-btn"),
+  };
+  const labels = { email: "用 Email 登入", register: "註冊新帳號", google: "用 Google 登入" };
+  const busyLabels = { email: "登入中…", register: "註冊中…", google: "連線中…" };
+  const showError = (msg) => { errorEl.textContent = msg; errorEl.style.display = msg ? "" : "none"; };
+  const wrap = async (kind, fn) => {
+    showError("");
+    for (const [k, b] of Object.entries(buttons)) { b.disabled = true; if (k === kind) b.textContent = busyLabels[kind]; }
+    try {
+      await fn();
+      closeDialog();
+    } catch (e) {
+      showError(authErrorText(e));
+    } finally {
+      for (const [k, b] of Object.entries(buttons)) { b.disabled = false; b.textContent = labels[k]; }
+    }
+  };
+  const credentials = () => {
+    const email = emailEl.value.trim();
+    if (!email) { showError("請先輸入 Email。"); return null; }
+    if (!passwordEl.value) { showError("請先輸入密碼。"); return null; }
+    return { email, password: passwordEl.value };
+  };
+  buttons.email.addEventListener("click", () => { const c = credentials(); if (c) wrap("email", () => signInEmail(c.email, c.password)); });
+  buttons.register.addEventListener("click", () => { const c = credentials(); if (c) wrap("register", () => registerEmail(c.email, c.password)); });
+  buttons.google.addEventListener("click", () => wrap("google", () => signInGoogle()));
+  passwordEl.addEventListener("keydown", (e) => { if (e.key === "Enter") buttons.email.click(); });
+  emailEl.focus();
+}
+document.getElementById("auth-btn").addEventListener("click", openAuthDialog);
+
 const KIND_LABEL = { paper: "歷屆整卷", cross: "跨年組卷", subject: "單科模考", weak: "弱點・診斷組卷" };
 const modeToggleHtml = (mode, name) => `<div style="display:flex;gap:.5rem" role="group" aria-label="${esc(name)}">
   ${["strict", "practice"].map((m) => `<button type="button" class="btn" data-mode="${m}" aria-pressed="${mode === m}" style="${mode === m ? "background:var(--accent-soft)" : ""}">${m === "strict" ? "嚴格" : "練習"}</button>`).join("")}
@@ -2268,7 +2834,7 @@ VIEWS.mockSetup = (app) => {
     app.querySelectorAll("[data-abandon]").forEach((b) => b.addEventListener("click", () => { clearMockSession(b.dataset.abandon); drawSessions(); }));
   }
   function historyHtml() {
-    const mocks = [...DB.mocks].sort((a, b) => b.id - a.id);
+    const mocks = [...DB.mocks].sort((a, b) => String(b.submittedAt).localeCompare(String(a.submittedAt)) || b.id - a.id);
     if (!mocks.length) return `<p class="small dim" style="margin-top:.5rem">尚無模考紀錄。</p>`;
     return ["paper", "cross", "subject", "weak"].map((kind) => {
       const rows = mocks.filter((m) => m.kind === kind);
@@ -2932,6 +3498,7 @@ VIEWS.mockDetail = (app, params) => {
   const initial = parseHash();
   navStack = [{ view: initial, scrollY: 0 }];
   render();
+  initAuth();
   // jump straight back into the most recent in-progress mock (runner force-submits if expired)
   const sessions = listMockSessions();
   if (sessions.length && initial.name === "home") {
